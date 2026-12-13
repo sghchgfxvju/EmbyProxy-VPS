@@ -1,6 +1,5 @@
 const fs = require('fs');
 const http = require('http');
-const net = require('net');
 const path = require('path');
 const DATA = '/tmp/embyproxy-data';
 try {
@@ -29,47 +28,37 @@ const orig = fs.promises[m].bind(fs.promises);
 fs.promises[m] = function (...args) { return orig(...args.map((a, idx) => idx < 2 ? mapPath(a) : a)); };
 }
 }
-process.env.PORT = '3333';
-console.log('starting embyproxy server');
-require('../server.js');
-console.log('embyproxy server required');
-let ready = null;
-function waitReady() {
-if (!ready) {
-ready = new Promise((resolve) => {
-const started = Date.now();
-const check = () => {
-const s = net.connect(3333, '127.0.0.1');
-s.on('connect', () => { s.end(); console.log('server ready'); resolve(true); });
-s.on('error', () => { if (Date.now() - started > 8000) resolve(false); else setTimeout(check, 100); });
+let handler = null;
+let startupError = null;
+const origCreateServer = http.createServer.bind(http);
+http.createServer = function (fn) {
+if (typeof fn === 'function') handler = fn;
+const s = origCreateServer(fn);
+s.on('error', (e) => console.error('server error', e.message));
+const origListen = s.listen.bind(s);
+s.listen = function (...args) { console.log('listen intercepted'); return s; };
+return s;
 };
-check();
-});
+try {
+console.log('starting embyproxy');
+require('../server.js');
+console.log('embyproxy loaded, handler =', typeof handler);
+} catch (e) {
+startupError = e;
+console.error('startup error', e);
 }
-return ready;
-}
-module.exports = async (req, res) => {
+http.createServer = origCreateServer;
+module.exports = (req, res) => {
 console.log('request', req.method, req.url);
-if (req.url && req.url.startsWith('/__ping')) { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('pong'); return; }
-const ok = await waitReady();
-if (!ok) { res.writeHead(502, { 'content-type': 'text/plain' }); res.end('server not ready'); return; }
-const headers = { ...req.headers };
-delete headers['content-length'];
-headers.host = '127.0.0.1:3333';
-const proxy = http.request({ host: '127.0.0.1', port: 3333, method: req.method, path: req.url, headers }, (up) => {
-console.log('upstream status', up.statusCode, req.url);
-res.writeHead(up.statusCode, up.headers);
-up.pipe(res);
-});
-proxy.setTimeout(50000, () => proxy.destroy(new Error('upstream timeout')));
-proxy.on('error', (e) => {
-console.error('proxy error', e.message);
-if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-res.end('proxy error: ' + e.message);
-});
-if (req.method === 'GET' || req.method === 'HEAD') { proxy.end(); return; }
-const chunks = [];
-req.on('data', (c) => chunks.push(c));
-req.on('end', () => proxy.end(Buffer.concat(chunks)));
-req.on('error', () => proxy.end());
+if (req.url && req.url.startsWith('/__ping')) {
+res.writeHead(200, { 'content-type': 'text/plain' });
+res.end('pong handler=' + typeof handler + (startupError ? ' error=' + startupError.stack : ''));
+return;
+}
+if (!handler) {
+res.writeHead(502, { 'content-type': 'text/plain' });
+res.end('startup error: ' + (startupError ? startupError.stack : 'no handler'));
+return;
+}
+handler(req, res);
 };
