@@ -30,15 +30,18 @@ fs.promises[m] = function (...args) { return orig(...args.map((a, idx) => idx < 
 }
 }
 process.env.PORT = '3333';
+console.log('starting embyproxy server');
 require('../server.js');
+console.log('embyproxy server required');
 let ready = null;
 function waitReady() {
 if (!ready) {
 ready = new Promise((resolve) => {
+const started = Date.now();
 const check = () => {
 const s = net.connect(3333, '127.0.0.1');
-s.on('connect', () => { s.end(); resolve(); });
-s.on('error', () => setTimeout(check, 100));
+s.on('connect', () => { s.end(); console.log('server ready'); resolve(true); });
+s.on('error', () => { if (Date.now() - started > 8000) resolve(false); else setTimeout(check, 100); });
 };
 check();
 });
@@ -46,17 +49,27 @@ check();
 return ready;
 }
 module.exports = async (req, res) => {
-await waitReady();
+console.log('request', req.method, req.url);
+if (req.url && req.url.startsWith('/__ping')) { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('pong'); return; }
+const ok = await waitReady();
+if (!ok) { res.writeHead(502, { 'content-type': 'text/plain' }); res.end('server not ready'); return; }
 const headers = { ...req.headers };
 delete headers['content-length'];
+headers.host = '127.0.0.1:3333';
 const proxy = http.request({ host: '127.0.0.1', port: 3333, method: req.method, path: req.url, headers }, (up) => {
+console.log('upstream status', up.statusCode, req.url);
 res.writeHead(up.statusCode, up.headers);
 up.pipe(res);
 });
+proxy.setTimeout(50000, () => proxy.destroy(new Error('upstream timeout')));
 proxy.on('error', (e) => {
+console.error('proxy error', e.message);
 if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
 res.end('proxy error: ' + e.message);
 });
-if (req.readableEnded || req.complete) proxy.end();
-else req.pipe(proxy);
+if (req.method === 'GET' || req.method === 'HEAD') { proxy.end(); return; }
+const chunks = [];
+req.on('data', (c) => chunks.push(c));
+req.on('end', () => proxy.end(Buffer.concat(chunks)));
+req.on('error', () => proxy.end());
 };
